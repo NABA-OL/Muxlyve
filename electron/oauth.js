@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { startTwitchChat, stopTwitchChat, startYoutubeChat, stopYoutubeChat, startKickChat, stopKickChat, setKickFetchImpl, getYoutubeLiveChatId } from '../src/chat.js';
+import { shouldAttemptRefresh, recordRefreshFailure, clearRefreshFailure, isSessionExpired } from '../src/refreshGuard.js';
 import { setViewerCounts } from '../src/viewers.js';
 import { setChatModeHandler, setChatSendHandler, setChatPinHandler, setChatUnpinHandler, setChatGetPinnedHandler, setChatBanHandler } from '../src/chatmod.js';
 import { tMap } from '../src/i18n.js';
@@ -52,7 +53,7 @@ const PLATFORMS = {
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
     tokenUrl: 'https://oauth2.googleapis.com/token',
     // youtube.force-ssl → banear/silenciar (banYoutubeUser) y enviar mensaje
-    // (sendYoutubeMessage) — en revisión de Google, ver YOUTUBE_MODERATION_PENDING abajo.
+    // (sendYoutubeMessage) — aprobado por Google, ver YOUTUBE_MODERATION_PENDING abajo.
     // Cambiar el scope invalida los tokens ya emitidos — quien ya conectó YouTube antes de
     // esto necesita reconectar.
     scope: 'https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl',
@@ -108,12 +109,11 @@ const PLATFORMS = {
   },
 };
 
-// Google todavía no aprobó youtube.force-ssl (scope agregado arriba en PLATFORMS.youtube)
-// — bloquea banear/silenciar y enviar mensaje en YouTube SOLO en producción empaquetada
-// (en dev sigue andando, para grabar el video de demostración que pide la revisión de
-// Google y para seguir probando). Mismo patrón que YOUTUBE_OAUTH_PENDING (panel-client.js)
-// tuvo para el login. Cuando llegue la aprobación, cambiar esto a false y listo.
-const YOUTUBE_MODERATION_PENDING = true;
+// Google aprobó youtube.force-ssl (scope en PLATFORMS.youtube) — correo del 2026-09-18,
+// proyecto muxlyve-500619. El flag queda en false: banear/silenciar y enviar mensaje en
+// YouTube funcionan también en producción empaquetada. Si algún día se vuelve a pedir
+// verificación (scope nuevo o cambio en la pantalla de consentimiento), ponerlo en true.
+const YOUTUBE_MODERATION_PENDING = false;
 function youtubeModerationBlockedMsg() {
   return t('YouTube: moderación disponible en una próxima versión (en espera de aprobación de Google).');
 }
@@ -424,6 +424,7 @@ export async function connect(platform, panelPort) {
             broadcasterId: broadcasterId || null,
           };
           writeTokens(all);
+          clearRefreshFailure(platform);
           if (platform === 'twitch' && login) startTwitchChat(login);
           if (platform === 'youtube') startYoutubeChat(() => getValidToken('youtube'));
           if (platform === 'kick' && login) startKickChat(login, username);
@@ -443,6 +444,7 @@ export function disconnect(platform) {
   const all = readTokens();
   delete all[platform];
   writeTokens(all);
+  clearRefreshFailure(platform);
   if (platform === 'twitch') stopTwitchChat();
   if (platform === 'youtube') stopYoutubeChat();
   if (platform === 'kick') stopKickChat();
@@ -458,7 +460,20 @@ export function resumeChatIfConnected() {
   if (tokens.kick?.login) startKickChat(tokens.kick.login, tokens.kick.username);
 }
 
-async function refreshAccessToken(platform) {
+// Una sola petición de refresco a la vez por plataforma: Twitch y Kick rotan el refresh_token
+// (cada uno sirve una vez), así que dos refrescos simultáneos — el polling de espectadores y
+// un cambio de título, por ejemplo — hacían que el segundo invalidara la sesión del primero.
+const refreshInFlight = new Map();
+function refreshAccessToken(platform) {
+  if (!shouldAttemptRefresh(platform)) return Promise.resolve(null);
+  const running = refreshInFlight.get(platform);
+  if (running) return running;
+  const pending = requestTokenRefresh(platform).finally(() => refreshInFlight.delete(platform));
+  refreshInFlight.set(platform, pending);
+  return pending;
+}
+
+async function requestTokenRefresh(platform) {
   const cfg = PLATFORMS[platform];
   const all = readTokens();
   const tok = all[platform];
@@ -477,9 +492,16 @@ async function refreshAccessToken(platform) {
       body: params.toString(),
     });
     if (!res.ok) {
-      console.error(`[oauth] ${cfg.name}: fallo al refrescar token (status ${res.status}).`);
+      const { permanent, first } = recordRefreshFailure(platform, res.status);
+      if (first) {
+        // El cuerpo del error trae el motivo (invalid_grant, invalid_client…); no incluye secretos.
+        const detail = (await res.text().catch(() => '')).slice(0, 200);
+        console.error(`[oauth] ${cfg.name}: fallo al refrescar token (status ${res.status})${detail ? ' — ' + detail : ''}.` +
+          (permanent ? ` La sesión de ${cfg.name} venció o fue revocada: reconecta la cuenta desde el panel. No se reintentará hasta entonces.` : ' Se reintentará en unos minutos.'));
+      }
       return null;
     }
+    clearRefreshFailure(platform);
     const data = await res.json();
     all[platform] = {
       ...tok,
@@ -491,7 +513,9 @@ async function refreshAccessToken(platform) {
     writeTokens(all);
     return all[platform].access_token;
   } catch (err) {
-    console.error(`[oauth] ${cfg.name}: excepción al refrescar token —`, err.message);
+    if (recordRefreshFailure(platform, 0).first) {
+      console.error(`[oauth] ${cfg.name}: excepción al refrescar token —`, err.message);
+    }
     return null;
   }
 }
@@ -525,7 +549,11 @@ export function getStatus() {
   const result = {};
   for (const p of ['twitch', 'youtube', 'kick', 'tiktok']) {
     const t = all[p];
-    result[p] = t ? { connected: true, username: t.username || null } : { connected: false };
+    // Sesión vencida (refresh_token muerto): se muestra como desconectada para que el panel
+    // ofrezca "Conectar" en vez de aparentar una cuenta que ya no responde.
+    result[p] = t && !isSessionExpired(p)
+      ? { connected: true, username: t.username || null }
+      : { connected: false, expired: !!t };
   }
   return result;
 }
@@ -841,8 +869,19 @@ async function sendKickMessage(text) {
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    const t = await res.text().catch(() => '');
-    return { ok: false, error: `Kick ${res.status}: ${t.slice(0, 200)}` };
+    const detail = await res.text().catch(() => '');
+    // 401/403: sesión vencida o token emitido sin el permiso chat:write — en ambos casos la
+    // solución es la misma y el usuario no tiene cómo deducirla de un "403" a secas.
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: `${t('Kick rechazó el envío (sesión o permisos) — reconecta Kick desde el panel.')} (${res.status})` };
+    }
+    return { ok: false, error: `Kick ${res.status}: ${detail.slice(0, 200)}` };
+  }
+  // Kick puede responder 200 con is_sent:false (el mensaje no se publicó: modo lento, solo
+  // seguidores, filtros del canal…). Antes se contaba como enviado y el usuario no veía nada.
+  const sent = await res.json().then((d) => d?.data?.is_sent, () => undefined);
+  if (sent === false) {
+    return { ok: false, error: t('Kick no publicó el mensaje — revisa si tu chat tiene modo lento, solo seguidores o filtros activos.') };
   }
   return { ok: true };
 }
@@ -879,6 +918,10 @@ export async function sendChatMessage(text) {
     } catch (err) {
       results[platform] = { ok: false, error: err.message };
     }
+    // Sin esto, un envío fallido solo vivía en un toast que desaparece: ni el usuario ni
+    // "Reportar un problema" tenían rastro de qué plataforma falló ni por qué. No se loguea
+    // el texto del mensaje, solo el motivo.
+    if (!results[platform].ok) console.warn(`[chat-send] ${platform}: ${results[platform].error}`);
   }
   return results;
 }

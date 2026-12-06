@@ -906,10 +906,13 @@
       const entries = Object.entries(results || {});
       if (!entries.length) { toast('Conecta Twitch o Kick primero.', true); return; }
       const failed = entries.filter(([, r]) => !r.ok);
-      if (!failed.length) { input.value = ''; }
-      else {
-        const [, firstErr] = failed[0];
-        toast((firstErr.error || ('Falló en ' + failed.map(([p]) => p).join(', '))), true);
+      const sentTo = entries.filter(([, r]) => r.ok).map(([p]) => p);
+      // Si llegó a alguna plataforma se limpia la caja: dejar el texto invitaba a reintentar y
+      // duplicar el mensaje en las que sí lo recibieron.
+      if (sentTo.length) input.value = '';
+      if (failed.length) {
+        const detail = failed.map(([p, r]) => r.error || ('Falló en ' + p)).join(' · ');
+        toast((sentTo.length ? 'Enviado a ' + sentTo.join(' + ') + '. ' : '') + detail, true);
       }
     } catch (e) {
       toast(e.message, true);
@@ -2815,8 +2818,10 @@
   async function loadAuthStatus() {
     if (!window.msOAuth) return;
     try {
-      lastAuthStatus = await window.msOAuth.status();
-      renderPlatforms();
+      const next = await window.msOAuth.status();
+      const changed = JSON.stringify(next) !== JSON.stringify(lastAuthStatus);
+      lastAuthStatus = next;
+      if (changed) renderPlatforms();
     } catch {}
   }
 
@@ -2979,3 +2984,4 @@
   pollViewers();
   setInterval(refresh, 2000); // refleja estado en vivo y reenvíos activos
   setInterval(pollViewers, 20000); // el backend sondea Twitch/Kick/YouTube cada 30s, no hace falta más seguido
+  setInterval(loadAuthStatus, 30000); // detecta una sesión OAuth vencida (ver refreshGuard.js) sin recargar el panel
